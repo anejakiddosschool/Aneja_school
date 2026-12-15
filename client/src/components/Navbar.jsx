@@ -101,6 +101,7 @@ const Navbar = () => {
     socket.on("ready", handleReady);
     socket.on("auth_failure", handleAuthFailure);
     socket.on("disconnect", handleDisconnect);
+    socket.on("disconnected", handleDisconnect);
 
     return () => {
       isMounted = false;
@@ -109,6 +110,7 @@ const Navbar = () => {
       socket.off("ready", handleReady);
       socket.off("auth_failure", handleAuthFailure);
       socket.off("disconnect", handleDisconnect);
+      socket.off("disconnected", handleDisconnect);
     };
   }, []);
 

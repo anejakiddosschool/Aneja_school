@@ -3,7 +3,7 @@ const express = require("express");
 const cors = require("cors");
 const connectDB = require("./config/db");
 require("./config/webPushConfig");
-const { initWhatsApp } = require("./whatsappClient");
+const { initWhatsApp, getClientStatus, getQrCode } = require("./whatsappClient");
 const path = require("path");
 const http = require("http");
 const { Server } = require("socket.io");
@@ -40,7 +40,7 @@ const server = http.createServer(app);
 
 const io = new Server(server, {
   cors: {
-    origin: process.env.FRONT_URL,
+    origin: (origin, callback) => callback(null, true),
     methods: ["GET", "POST"],
   },
 });
@@ -49,6 +49,17 @@ app.set("io", io);
 
 const onlineUsers = new Map();
 io.on("connection", (socket) => {
+  // Sync current WhatsApp status to the (re)connected client so it reflects
+  // connected / qr / disconnected immediately, even if it missed the initial broadcast.
+  const waStatus = getClientStatus();
+  if (waStatus === "connected") {
+    socket.emit("ready", "WhatsApp connected");
+  } else if (waStatus === "qr") {
+    socket.emit("qr", getQrCode());
+  } else {
+    socket.emit("disconnected", "WhatsApp disconnected");
+  }
+
   socket.on("addNewUser", (userId) => {
     onlineUsers.set(userId, socket.id);
   });
