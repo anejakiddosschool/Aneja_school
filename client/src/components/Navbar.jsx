@@ -53,19 +53,26 @@ const Navbar = () => {
         .then((data) => {
           if (!isMounted) return;
           if (data.status === "connected") {
+            setQr("");
             setWhatsappStatus("WhatsApp connected ✅");
             setShowWarningBanner(false);
           } else if (data.status === "qr" && data.qrCode) {
             setQr(data.qrCode);
             setWhatsappStatus("Scan this QR with WhatsApp");
             setShowWarningBanner(true);
+          } else if (data.status === "connecting") {
+            setQr("");
+            setWhatsappStatus("Connecting...");
+            setShowWarningBanner(false);
           } else {
+            setQr("");
             setWhatsappStatus("Disconnected ❌");
             setShowWarningBanner(true);
           }
         })
         .catch(() => {
           if (isMounted) {
+            setQr("");
             setWhatsappStatus("Disconnected ❌");
             setShowWarningBanner(true);
           }
@@ -89,7 +96,12 @@ const Navbar = () => {
       setQr("");
       setWhatsappStatus(msg || "WhatsApp connected ✅");
       setShowWarningBanner(false);
-      setShowWhatsAppQr(false);
+    };
+
+    const handleConnecting = () => {
+      setQr("");
+      setWhatsappStatus("Connecting...");
+      setShowWarningBanner(false);
     };
 
     const handleAuthFailure = (msg) => {
@@ -100,20 +112,26 @@ const Navbar = () => {
     const handleDisconnect = () => {
       setWhatsappStatus("Disconnected ❌");
       setQr("");
-      setShowWhatsAppQr(false);
       setShowWarningBanner(true);
+    };
+
+    const handleSocketDisconnect = () => {
+      // Socket transport dropped (not WhatsApp). Keep last known state;
+      // the status poll will correct it when the server is reachable again.
+      console.log("Socket disconnected");
     };
 
     socket.on("connect", handleConnect);
     socket.on("reconnect", handleConnect);
     socket.on("qr", handleQr);
     socket.on("ready", handleReady);
+    socket.on("connecting", handleConnecting);
     socket.on("auth_failure", handleAuthFailure);
-    socket.on("disconnect", handleDisconnect);
     socket.on("disconnected", handleDisconnect);
+    socket.on("disconnect", handleSocketDisconnect);
 
-    // Fallback poll: status ko har 15 second mein check karein agar socket event miss ho gaya ho
-    pollTimer = setInterval(fetchWaStatus, 15000);
+    // Fallback poll so a missed socket event never leaves a stale QR on screen.
+    pollTimer = setInterval(fetchWaStatus, 3000);
 
     return () => {
       isMounted = false;
@@ -122,9 +140,10 @@ const Navbar = () => {
       socket.off("reconnect", handleConnect);
       socket.off("qr", handleQr);
       socket.off("ready", handleReady);
+      socket.off("connecting", handleConnecting);
       socket.off("auth_failure", handleAuthFailure);
-      socket.off("disconnect", handleDisconnect);
       socket.off("disconnected", handleDisconnect);
+      socket.off("disconnect", handleSocketDisconnect);
     };
   }, []);
 
@@ -156,7 +175,6 @@ const Navbar = () => {
   const handleWaLogout = async () => {
     setWhatsappStatus("Logging out...");
     setQr("");
-    setShowWhatsAppQr(false);
     setShowWarningBanner(true);
     try {
       await fetch(`${BACKEND}/api/whatsapp/logout`, { method: "POST" });
@@ -167,12 +185,49 @@ const Navbar = () => {
     }
   };
 
+  const handleWaReconnect = async () => {
+    setWhatsappStatus("Connecting...");
+    setQr("");
+    try {
+      await fetch(`${BACKEND}/api/whatsapp/reconnect`, { method: "POST" });
+    } catch (error) {
+      console.error("Reconnect failed", error);
+      setWhatsappStatus("Disconnected ❌");
+    }
+  };
+
+  // Refresh status immediately whenever the WhatsApp panel is opened.
+  useEffect(() => {
+    if (!showWhatsAppQr) return;
+    fetch(`${BACKEND}/api/whatsapp/status`)
+      .then((res) => res.json())
+      .then((data) => {
+        if (data.status === "connected") {
+          setQr("");
+          setWhatsappStatus("WhatsApp connected ✅");
+          setShowWarningBanner(false);
+        } else if (data.status === "qr" && data.qrCode) {
+          setQr(data.qrCode);
+          setWhatsappStatus("Scan this QR with WhatsApp");
+          setShowWarningBanner(true);
+        } else if (data.status === "connecting") {
+          setQr("");
+          setWhatsappStatus("Connecting...");
+          setShowWarningBanner(false);
+        } else {
+          setQr("");
+          setWhatsappStatus("Disconnected ❌");
+        }
+      })
+      .catch(() => {});
+  }, [showWhatsAppQr]);
+
   const statusMeta = useMemo(() => {
     const value = whatsappStatus.toLowerCase();
     if (qr) return { label: "Scan QR", dot: "bg-amber-500 animate-pulse", iconBg: "bg-amber-50 border-amber-200", iconText: "text-amber-600" };
     if (value.includes("connected")) return { label: "Connected", dot: "bg-emerald-500", iconBg: "bg-emerald-50 border-emerald-200", iconText: "text-emerald-600" };
     if (value.includes("logging out")) return { label: "Logging out", dot: "bg-orange-500", iconBg: "bg-orange-50 border-orange-200", iconText: "text-orange-600" };
-    if (value.includes("checking")) return { label: "Checking", dot: "bg-sky-500", iconBg: "bg-sky-50 border-sky-200", iconText: "text-sky-600" };
+    if (value.includes("connecting") || value.includes("checking")) return { label: "Connecting", dot: "bg-sky-500 animate-pulse", iconBg: "bg-sky-50 border-sky-200", iconText: "text-sky-600" };
     if (value.includes("auth failure")) return { label: "Auth issue", dot: "bg-red-500", iconBg: "bg-red-50 border-red-200", iconText: "text-violet-700" };
     return { label: "Disconnected", dot: "bg-red-500", iconBg: "bg-red-50 border-red-200", iconText: "text-red-600" };
   }, [whatsappStatus, qr]);
@@ -360,10 +415,22 @@ const Navbar = () => {
                               Disconnect Device
                             </button>
                           </div>
-                        ) : (
+                        ) : whatsappStatus.toLowerCase().includes("checking") || whatsappStatus.toLowerCase().includes("connecting") || whatsappStatus.toLowerCase().includes("logging") ? (
                           <div className="flex flex-col items-center py-6">
                             <div className="mx-auto mb-4 h-8 w-8 animate-spin rounded-full border-2 border-gray-200 border-t-violet-500" />
-                            <p className="text-xs text-gray-400">Awaiting server response...</p>
+                            <p className="text-xs text-gray-400">Waiting for WhatsApp server...</p>
+                          </div>
+                        ) : (
+                          <div className="flex flex-col items-center text-center w-full py-2">
+                            <div className="mb-4 flex h-16 w-16 items-center justify-center rounded-full border bg-red-50 border-red-200">
+                              <svg className="h-8 w-8 text-red-500" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2.5}>
+                                <path strokeLinecap="round" strokeLinejoin="round" d="M12 9v2m0 4h.01M5 13l4 4L19 7" />
+                              </svg>
+                            </div>
+                            <p className="text-xs font-medium text-gray-600 mb-4">WhatsApp is not connected. Reconnect to get a new QR code.</p>
+                            <button onClick={handleWaReconnect} className="rounded-xl bg-violet-600 hover:bg-violet-700 text-white px-4 py-2.5 text-xs font-bold transition w-full">
+                              Reconnect WhatsApp
+                            </button>
                           </div>
                         )}
                       </div>

@@ -129,6 +129,7 @@ const ReportCardPage = ({ studentId, isAutoUploadMode = false, academicYear, onU
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
   const [uploading, setUploading] = useState(false);
+  const [uploadStage, setUploadStage] = useState("");
   const [dialogOpen, setDialogOpen] = useState(false);
 
   const [darkTheme, setDarkTheme] = useState(false);
@@ -703,26 +704,31 @@ const ReportCardPage = ({ studentId, isAutoUploadMode = false, academicYear, onU
     document.head.appendChild(newMeta);
     if (originalMeta) originalMeta.remove();
 
-    await new Promise((r) => setTimeout(r, 300));
-    // const node = document.getElementById("reportCard");
+    try {
+      await new Promise((r) => setTimeout(r, 100));
       const node = document.getElementById(`reportCard-${id}`);
+      if (!node) throw new Error("Report card is not ready yet. Please try again.");
 
-    const dataUrl = await domtoimage.toPng(node, {
-      quality: 1,
-      bgcolor: "white",
-      width: node.scrollWidth * 2,
-      height: node.scrollHeight * 2,
-      style: {
-        transform: "scale(2)",
-        transformOrigin: "top left",
-        width: `${node.scrollWidth}px`,
-        height: `${node.scrollHeight}px`,
-      },
-    });
+      // JPEG at 1.5x is much smaller and faster to capture and upload than
+      // the old 2x PNG, while still looking sharp on screen and in print.
+      const dataUrl = await domtoimage.toJpeg(node, {
+        quality: 0.9,
+        bgcolor: "#ffffff",
+        width: node.scrollWidth * 1.5,
+        height: node.scrollHeight * 1.5,
+        style: {
+          transform: "scale(1.5)",
+          transformOrigin: "top left",
+          width: `${node.scrollWidth}px`,
+          height: `${node.scrollHeight}px`,
+        },
+      });
 
-    document.head.removeChild(newMeta);
-    if (originalMeta) document.head.appendChild(originalMeta);
-    return dataUrl;
+      return dataUrl;
+    } finally {
+      if (newMeta.parentNode) document.head.removeChild(newMeta);
+      if (originalMeta) document.head.appendChild(originalMeta);
+    }
   };
 
   const handleCapture = async () => {
@@ -730,7 +736,7 @@ const ReportCardPage = ({ studentId, isAutoUploadMode = false, academicYear, onU
       const dataUrl = await generateReportCardImage();
       const link = document.createElement("a");
       link.href = dataUrl;
-      link.download = `${student?.fullName || "report-card"}.png`;
+      link.download = `${student?.fullName || "report-card"}.jpg`;
       link.click();
     } catch (err) {
       console.error("Capture failed:", err);
@@ -799,37 +805,16 @@ const ReportCardPage = ({ studentId, isAutoUploadMode = false, academicYear, onU
 
     const saveReportCardToCloud = async (studentIdToSave) => {
     setUploading(true);
+    setUploadStage("capturing");
     try {
-      // 🌟 NAYA LOGIC: PEHLE CHECK KARO KI KYA PURANI REPORT EXIST KARTI HAI?
-      const existingReportUrl =
-        viewType === "classTest" ? student?.reportClassTestUrl :
-        viewType === "ntseTest" ? student?.reportNTSEUrl :
-        viewType === "ptTest" ? student?.reportPTUrl :
-        student?.reportCardUrl;
+      const token = JSON.parse(localStorage.getItem("user"))?.token;
 
-      // Agar pehle se url hai, to usko backend se delete karao Cloudinary pe
-      if (existingReportUrl) {
-        const token = JSON.parse(localStorage.getItem("user"))?.token;
-        const deleteEndpoints = {
-          classTest: "class-test-report",
-          ntseTest: "ntse-report",
-          ptTest: "pt-report",
-          reportCard: "report-card",
-        };
-        try {
-          await axios.delete(
-            `${API_URL}/students/${studentIdToSave}/${deleteEndpoints[viewType]}`,
-            { headers: { Authorization: `Bearer ${token}` } }
-          );
-          console.log("Old report successfully overwritten/deleted");
-        } catch (delErr) {
-          console.log("Old report delete skipped or failed:", delErr.message);
-        }
-      }
-
-      // Naya image capture aur Cloudinary pe upload ka normal logic
+      // Generate the report image first. The old report is NOT deleted here,
+      // so a failed upload can never lose the existing report.
       const dataUrl = await generateReportCardImage();
       const blob = await (await fetch(dataUrl)).blob();
+
+      setUploadStage("uploading");
 
       const timestamp = new Date()
         .toLocaleString("en-IN", {
@@ -853,7 +838,7 @@ const ReportCardPage = ({ studentId, isAutoUploadMode = false, academicYear, onU
         viewType === "ptTest" ? "pttest" :
         "reportcard";
 
-      const fileName = `${studentName}_${grade}_${typeSuffix}_${timestamp}.png`;
+      const fileName = `${studentName}_${grade}_${typeSuffix}_${timestamp}.jpg`;
 
       const formData = new FormData();
       formData.append("file", blob, fileName);
@@ -865,31 +850,56 @@ const ReportCardPage = ({ studentId, isAutoUploadMode = false, academicYear, onU
         reportCard: "report-card",
       };
 
-      await axios.post(
+      const res = await axios.post(
         `${API_URL}/students/${studentIdToSave}/${endpoints[viewType]}`,
         formData,
-        { headers: { "Content-Type": "multipart/form-data" } }
+        {
+          headers: {
+            "Content-Type": "multipart/form-data",
+            ...(token ? { Authorization: `Bearer ${token}` } : {}),
+          },
+          timeout: 60000,
+        }
       );
 
+      const uploadedUrl = res?.data?.reportCardUrl || res?.data?.data?.url;
+      const urlFieldMap = {
+        classTest: "reportClassTestUrl",
+        ntseTest: "reportNTSEUrl",
+        ptTest: "reportPTUrl",
+        reportCard: "reportCardUrl",
+      };
+      if (uploadedUrl) {
+        setStudent((prev) =>
+          prev ? { ...prev, [urlFieldMap[viewType]]: uploadedUrl } : prev
+        );
+      }
+
       if (isAutoUploadMode) {
-        if (onUploadSuccess) onUploadSuccess();
+        if (onUploadSuccess) onUploadSuccess(undefined, uploadedUrl, viewType);
       } else {
         toast.success("Report uploaded successfully!");
         if (!studentId) {
           window.location.reload();
         } else if (typeof onUploadSuccess === "function") {
-          onUploadSuccess();
+          onUploadSuccess(undefined, uploadedUrl, viewType);
         }
       }
     } catch (err) {
       console.error("Report upload failed:", err);
+      const errMsg =
+        err?.response?.data?.details ||
+        err?.response?.data?.message ||
+        err?.message ||
+        "Upload failed! Please try again.";
       if (isAutoUploadMode) {
         if (onUploadSuccess) onUploadSuccess(err);
       } else {
-        toast.error("Upload failed! Please try again.");
+        toast.error(errMsg);
       }
     } finally {
       setUploading(false);
+      setUploadStage("");
     }
   };
 
@@ -897,6 +907,7 @@ const ReportCardPage = ({ studentId, isAutoUploadMode = false, academicYear, onU
   const handleDeleteUploadedReport = async (studentIdToDelete) => {
     if (!window.confirm("Are you sure you want to delete this report?")) return;
     setUploading(true);
+    setUploadStage("deleting");
     try {
       const token = JSON.parse(localStorage.getItem("user"))?.token;
       const endpoints = {
@@ -927,10 +938,16 @@ const ReportCardPage = ({ studentId, isAutoUploadMode = false, academicYear, onU
       toast.error("Failed to delete report.");
     }
     setUploading(false);
+    setUploadStage("");
   };
 
     if (loading)
-    return <p className="loading">Generating Authentic Report Card...</p>;
+    return (
+      <div className="flex flex-col items-center justify-center py-20 gap-4">
+        <div className="w-12 h-12 rounded-full border-4 border-violet-100 border-t-violet-600 animate-spin" />
+        <p className="text-sm font-semibold text-gray-500">Generating report card...</p>
+      </div>
+    );
   if (error) return <p className="error">{error}</p>;
 
   const currentYearReportsForRender = academicYear 
@@ -958,6 +975,47 @@ const ReportCardPage = ({ studentId, isAutoUploadMode = false, academicYear, onU
 
   return (
     <>
+      {uploading && !isAutoUploadMode && (
+        <div
+          style={{
+            position: "fixed",
+            inset: 0,
+            zIndex: 10000,
+            background: "rgba(15, 23, 42, 0.55)",
+            backdropFilter: "blur(4px)",
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "center",
+          }}
+        >
+          <div
+            style={{
+              background: "#fff",
+              borderRadius: 16,
+              padding: "28px 32px",
+              boxShadow: "0 20px 50px rgba(0,0,0,0.25)",
+              display: "flex",
+              flexDirection: "column",
+              alignItems: "center",
+              gap: 12,
+              minWidth: 260,
+            }}
+          >
+            <div className="w-12 h-12 rounded-full border-4 border-violet-100 border-t-violet-600 animate-spin" />
+            <p style={{ fontWeight: 700, color: "#1f2937", margin: 0 }}>
+              {uploadStage === "uploading"
+                ? "Uploading report..."
+                : uploadStage === "deleting"
+                  ? "Deleting report..."
+                  : "Generating report..."}
+            </p>
+            <p style={{ fontSize: 12, color: "#6b7280", margin: 0 }}>
+              {student?.fullName ? `${student.fullName} • Please wait` : "Please wait"}
+            </p>
+          </div>
+        </div>
+      )}
+
       {/* 🌟 HIDDEN TRIGGER BUTTON FOR BULK UPLOAD 🌟 */}
       <button 
          id={`trigger-upload-${id}`} 
@@ -1039,14 +1097,18 @@ const ReportCardPage = ({ studentId, isAutoUploadMode = false, academicYear, onU
                       disabled={uploading}
                       onClick={() => saveReportCardToCloud(id)}
                     >
-                      {uploading ? "..." : "Re-upload"}
+                      {uploading
+                        ? uploadStage === "uploading"
+                          ? "Uploading..."
+                          : "Generating..."
+                        : "Re-upload"}
                     </button>
                     <button
                       className="btn btn-red"
                       disabled={uploading}
                       onClick={() => handleDeleteUploadedReport(student._id)}
                     >
-                      Delete
+                      {uploading && uploadStage === "deleting" ? "Deleting..." : "Delete"}
                     </button>
                   </>
                 ) : (
@@ -1055,7 +1117,11 @@ const ReportCardPage = ({ studentId, isAutoUploadMode = false, academicYear, onU
                     disabled={uploading}
                     onClick={() => saveReportCardToCloud(id)}
                   >
-                    ⬆ Upload Report
+                    {uploading
+                      ? uploadStage === "uploading"
+                        ? "Uploading..."
+                        : "Generating..."
+                      : "⬆ Upload Report"}
                   </button>
                 )}
               </>

@@ -65,8 +65,10 @@ io.on("connection", (socket) => {
   const waStatus = getClientStatus();
   if (waStatus === "connected") {
     socket.emit("ready", "WhatsApp connected");
-  } else if (waStatus === "qr") {
+  } else if (waStatus === "qr" && getQrCode()) {
     socket.emit("qr", getQrCode());
+  } else if (waStatus === "connecting") {
+    socket.emit("connecting", "WhatsApp connecting...");
   } else {
     socket.emit("disconnected", "WhatsApp disconnected");
   }
@@ -86,7 +88,11 @@ io.on("connection", (socket) => {
   });
 });
 // initialize WhatsApp client (after Socket.IO is ready)
-initWhatsApp(io);
+// Set WHATSAPP_ENABLED=false in local/dev .env so a local server does not
+// steal the WhatsApp session from production.
+if (process.env.WHATSAPP_ENABLED !== "false") {
+  initWhatsApp(io);
+}
 app.use(cors());
 app.use(express.json({ limit: '50mb' }));
 app.use(express.urlencoded({ extended: true, limit: '50mb' }));

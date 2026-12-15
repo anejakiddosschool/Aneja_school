@@ -1489,7 +1489,7 @@
 // export default StudentListPage;
 
 
-import React, { useState, useEffect, useMemo } from "react";
+import React, { useState, useEffect, useMemo, useRef } from "react";
 import { createPortal } from "react-dom";
 import { Link } from "react-router-dom";
 import studentService from "../services/studentService";
@@ -1508,13 +1508,27 @@ import { jsPDF } from "jspdf";
 
 const API_URL = (import.meta.env.VITE_API_URL || "").replace(/\/$/, "");
 
+// Run async workers with a fixed concurrency limit.
+const runWithConcurrency = async (items, limit, worker) => {
+  let nextIndex = 0;
+  const runnerCount = Math.min(limit, items.length);
+  const runners = Array.from({ length: runnerCount }, async () => {
+    while (true) {
+      const index = nextIndex++;
+      if (index >= items.length) return;
+      await worker(items[index], index);
+    }
+  });
+  await Promise.all(runners);
+};
+
 // Generate PDF from report card DOM element using html2canvas + jsPDF
 const generateReportCardPDF = async (studentId) => {
   // Wait for React to render the correct report type view before capturing
-  for (let i = 0; i < 20; i++) {
+  for (let i = 0; i < 200; i++) {
     const element = document.getElementById(`printableArea-${studentId}`);
     if (element && element.children.length > 0) break;
-    await new Promise((r) => setTimeout(r, 200));
+    await new Promise((r) => setTimeout(r, 100));
   }
 
   const element = document.getElementById(`printableArea-${studentId}`);
@@ -1534,47 +1548,44 @@ const generateReportCardPDF = async (studentId) => {
   elementClone.style.overflow = "visible";
   document.body.appendChild(elementClone);
 
-  const canvas = await html2canvas(elementClone, {
-    scale: 2,
-    backgroundColor: "#ffffff",
-    logging: false,
-    useCORS: true,
-    scrollX: 0,
-    scrollY: 0,
-    useCORS: true,
-    allowTaint: true,
-    foreignObjectRendering: false,
-  });
+  let canvas;
+  try {
+    canvas = await html2canvas(elementClone, {
+      scale: 1.5,
+      backgroundColor: "#ffffff",
+      logging: false,
+      useCORS: true,
+      scrollX: 0,
+      scrollY: 0,
+      foreignObjectRendering: false,
+    });
+  } finally {
+    if (elementClone.parentNode) document.body.removeChild(elementClone);
+  }
 
-  // Clean up cloned element
-  document.body.removeChild(elementClone);
-
-  const imgData = canvas.toDataURL("image/jpeg", 0.95);
-  const imgWidth = 210; // A4 width in mm
-  const imgHeight = (canvas.height * imgWidth) / canvas.width;
+  const imgData = canvas.toDataURL("image/jpeg", 0.88);
 
   const pdf = new jsPDF({
     orientation: "p",
     unit: "mm",
     format: "a4",
+    compress: true,
   });
 
-  // Calculate proper scaling to fit page width
-  const pdfWidth = 210; // A4 width in mm
-  const pdfHeight = 297; // A4 height in mm
-  const imgAspect = imgData.height / imgData.width;
-  const canvasAspect = canvas.height / canvas.width;
+  // Fit the captured image inside one A4 page.
+  const pdfWidth = 210;
+  const pdfHeight = 297;
+  const imgAspect = canvas.height / canvas.width;
 
   let finalWidth = pdfWidth;
   let finalHeight = finalWidth * imgAspect;
 
-  // If image is taller than page, scale to fit height
   if (finalHeight > pdfHeight) {
     finalHeight = pdfHeight;
     finalWidth = finalHeight / imgAspect;
   }
 
-  pdf.addImage(imgData, "PNG", 0, 0, finalWidth, finalHeight);
+  pdf.addImage(imgData, "JPEG", 0, 0, finalWidth, finalHeight);
   const pdfDataUrl = pdf.output("datauristring");
 
   // Return pure base64 (strip data:application/pdf;base64, prefix)
@@ -1615,12 +1626,61 @@ const StudentListPage = () => {
   const [personalMessageStudentId, setPersonalMessageStudentId] =
     useState(null);
   const [personalMessageContent, setPersonalMessageContent] = useState("");
+  const [sendingPersonalId, setSendingPersonalId] = useState(null);
   const [selectedStudentIds, setSelectedStudentIds] = useState([]);
   const [isBulkUploading, setIsBulkUploading] = useState(false);
-  const [bulkProgress, setBulkProgress] = useState({ current: 0, total: 0 });
+  const [bulkProgress, setBulkProgress] = useState({ current: 0, total: 0, sent: 0, failed: 0 });
   const [bulkActionType, setBulkActionType] = useState("");
   const [bulkReportType, setBulkReportType] = useState("reportCard");
-  const [hiddenStudentForReport, setHiddenStudentForReport] = useState(null);
+  const [bulkCurrentName, setBulkCurrentName] = useState("");
+  const [bulkSummary, setBulkSummary] = useState(null);
+  const [hiddenReports, setHiddenReports] = useState([]);
+  const pendingUploadsRef = useRef(new Map());
+
+  const waitForDom = async (check, timeoutMs = 25000, intervalMs = 120) => {
+    const start = Date.now();
+    while (Date.now() - start < timeoutMs) {
+      const result = check();
+      if (result) return result;
+      await new Promise((r) => setTimeout(r, intervalMs));
+    }
+    return null;
+  };
+
+  const addHiddenReport = (studentId, reportType) => {
+    const key = `${studentId}-${reportType}-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+    setHiddenReports((prev) => [...prev, { key, studentId, reportType }]);
+    return key;
+  };
+
+  const removeHiddenReport = (key) => {
+    setHiddenReports((prev) => prev.filter((entry) => entry.key !== key));
+  };
+
+  const applyUploadedUrl = (studentId, url, viewType) => {
+    if (!url) return;
+    const fieldMap = {
+      classTest: "reportClassTestUrl",
+      ntseTest: "reportNTSEUrl",
+      ptTest: "reportPTUrl",
+      reportCard: "reportCardUrl",
+    };
+    const field = fieldMap[viewType];
+    if (!field) return;
+    setAllStudents((prev) =>
+      prev.map((s) =>
+        s._id === studentId ? { ...s, [field]: url, updatedAt: new Date().toISOString() } : s
+      )
+    );
+  };
+
+  const handleHiddenUploadResult = (studentId, err, url, viewType) => {
+    if (!err && url) applyUploadedUrl(studentId, url, viewType);
+    const resolver = pendingUploadsRef.current.get(studentId);
+    if (!resolver) return;
+    pendingUploadsRef.current.delete(studentId);
+    resolver(err ? { ok: false, error: err } : { ok: true, url, viewType });
+  };
 
   const formatDate = (dateString) => {
     if (!dateString) return "No Data";
@@ -1878,13 +1938,6 @@ const StudentListPage = () => {
     )
       return;
 
-    const originalMeta = document.querySelector("meta[name=viewport]");
-    const newMeta = document.createElement("meta");
-    newMeta.name = "viewport";
-    newMeta.content = "width=1200";
-    document.head.appendChild(newMeta);
-    if (originalMeta) originalMeta.remove();
-
     const REPORT_TYPE_MAP = {
       reportCard: "reportCard",
       classTest: "classTest",
@@ -1896,50 +1949,93 @@ const StudentListPage = () => {
       ? ["reportCard", "classTest", "ntseTest", "ptTest"]
       : [REPORT_TYPE_MAP[bulkReportType] || "reportCard"];
 
+    const totalTasks = validStudents.length * reportTypes.length;
+    let processedCount = 0;
+    let successCount = 0;
+    let failedCount = 0;
+
     setBulkActionType("upload");
     setIsBulkUploading(true);
+    setBulkSummary(null);
+    setBulkCurrentName("");
+    setBulkProgress({ current: 0, total: totalTasks, sent: 0, failed: 0 });
 
-    let processedCount = 0;
-    const totalTasks = validStudents.length * reportTypes.length;
+    try {
+      // Run 3 students in parallel. Report types for the same student stay
+      // sequential so the trigger button id stays unique.
+      await runWithConcurrency(validStudents, 3, async (student) => {
+        for (const reportType of reportTypes) {
+          setBulkCurrentName(student.fullName);
+          updateStatus(student._id, `${reportType}: Generating ⏳`);
+          const hiddenKey = addHiddenReport(student._id, reportType);
 
-    for (const student of validStudents) {
-      for (const reportType of reportTypes) {
-        setBulkProgress({ current: processedCount + 1, total: totalTasks });
-        updateStatus(student._id, `${reportType}: Generating ⏳`);
+          const btn = await waitForDom(
+            () => document.getElementById(`trigger-upload-${student._id}`),
+            25000
+          );
 
-        setHiddenStudentForReport(student._id);
+          if (!btn) {
+            failedCount++;
+            updateStatus(student._id, `${reportType}: Failed ✗`);
+          } else {
+            updateStatus(student._id, `${reportType}: Uploading ☁️`);
+            const result = await new Promise((resolve) => {
+              let settled = false;
+              const finish = (res) => {
+                if (settled) return;
+                settled = true;
+                clearTimeout(timer);
+                if (pendingUploadsRef.current.get(student._id) === finish) {
+                  pendingUploadsRef.current.delete(student._id);
+                }
+                resolve(res);
+              };
+              const timer = setTimeout(() => {
+                finish({ ok: false, error: new Error("Upload timed out") });
+              }, 90000);
+              pendingUploadsRef.current.set(student._id, finish);
+              btn.click();
+            });
 
-        let waitTime = 0;
-        let btn = null;
-        while (waitTime < 12000) {
-          await new Promise((r) => setTimeout(r, 500));
-          btn = document.getElementById(`trigger-upload-${student._id}`);
-          if (btn) break;
-          waitTime += 500;
+            if (result.ok) {
+              successCount++;
+              updateStatus(student._id, `${reportType}: Uploaded ✓`);
+            } else {
+              failedCount++;
+              updateStatus(student._id, `${reportType}: Failed ✗`);
+            }
+          }
+
+          removeHiddenReport(hiddenKey);
+          processedCount++;
+          setBulkProgress({
+            current: processedCount,
+            total: totalTasks,
+            sent: successCount,
+            failed: failedCount,
+          });
+          await new Promise((r) => setTimeout(r, 80));
         }
-
-        if (btn) {
-          updateStatus(student._id, `${reportType}: Uploading ☁️`);
-          await new Promise((r) => setTimeout(r, 1000));
-          btn.click();
-          await new Promise((r) => setTimeout(r, 6000));
-          updateStatus(student._id, `${reportType}: Uploaded ✓`);
-        } else {
-          updateStatus(student._id, `${reportType}: Failed ✗ (Timeout)`);
-        }
-
-        setHiddenStudentForReport(null);
-        await new Promise((r) => setTimeout(r, 500));
-        processedCount++;
-      }
+      });
+    } finally {
+      setHiddenReports([]);
+      pendingUploadsRef.current.clear();
+      setIsBulkUploading(false);
+      setBulkCurrentName("");
     }
 
-    document.head.removeChild(newMeta);
-    if (originalMeta) document.head.appendChild(originalMeta);
+    setBulkSummary({
+      title: "Upload Complete",
+      total: totalTasks,
+      success: successCount,
+      failed: failedCount,
+    });
 
-    toast.success("Bulk Upload Completed!");
-    setIsBulkUploading(false);
-    loadInitialData();
+    if (failedCount > 0) {
+      toast.error(`Upload finished: ${successCount} uploaded, ${failedCount} failed.`);
+    } else {
+      toast.success(`Upload complete: ${successCount} report(s) uploaded.`);
+    }
   };
 
   const handleBulkDelete = async () => {
@@ -2069,28 +2165,27 @@ const StudentListPage = () => {
 
     setBulkActionType("print");
     setIsBulkUploading(true);
-    setBulkProgress({ current: 0, total: validStudents.length });
+    setBulkSummary(null);
+    setBulkCurrentName("");
+    setBulkProgress({ current: 0, total: validStudents.length, sent: 0, failed: 0 });
 
     let combinedHTML = "";
 
     for (let i = 0; i < validStudents.length; i++) {
       const student = validStudents[i];
-      setBulkProgress({ current: i + 1, total: validStudents.length });
+      setBulkCurrentName(student.fullName);
+      setBulkProgress({ current: i + 1, total: validStudents.length, sent: 0, failed: 0 });
       updateStatus(student._id, "Preparing Print ⏳");
 
-      setHiddenStudentForReport(student._id);
+      const hiddenKey = addHiddenReport(student._id, "reportCard");
 
-      let waitTime = 0;
-      let printArea = null;
-      while (waitTime < 10000) {
-        await new Promise((r) => setTimeout(r, 500));
-        printArea = document.getElementById(`printableArea-${student._id}`);
-        if (printArea) break;
-        waitTime += 500;
-      }
+      const printArea = await waitForDom(() => {
+        const el = document.getElementById(`printableArea-${student._id}`);
+        return el && el.children.length > 0 ? el : null;
+      }, 20000);
 
       if (printArea) {
-        await new Promise((r) => setTimeout(r, 1000));
+        await new Promise((r) => setTimeout(r, 100));
         combinedHTML += `
   <div class="print-page-wrapper" style="page-break-after: always;">
     ${printArea.outerHTML}
@@ -2101,14 +2196,15 @@ const StudentListPage = () => {
         updateStatus(student._id, "Failed ✗");
       }
 
-      setHiddenStudentForReport(null);
-      await new Promise((r) => setTimeout(r, 300));
+      removeHiddenReport(hiddenKey);
+      await new Promise((r) => setTimeout(r, 80));
     }
 
     document.head.removeChild(newMeta);
     if (originalMeta) document.head.appendChild(originalMeta);
 
     setIsBulkUploading(false);
+    setBulkCurrentName("");
 
     if (combinedHTML) {
       let styles = "";
@@ -2182,56 +2278,113 @@ const StudentListPage = () => {
       selectedStudentIds.includes(s._id),
     );
     if (validStudents.length === 0) return toast.error("No students selected.");
+    if (!whatsappReady) {
+      return toast.error("WhatsApp is not connected. Please scan the QR code first.");
+    }
     if (
       !window.confirm(`Send ${labelName} to ${validStudents.length} parents?`)
     )
       return;
 
     const sessionId = `bulk_${Date.now()}`;
+    const needsPdf = ["reportCard", "classTest", "ntse", "ptTest"].includes(reportType);
+    const hiddenType =
+      reportType === "ntse" ? "ntseTest" :
+      reportType === "ptTest" ? "ptTest" :
+      reportType === "classTest" ? "classTest" :
+      "reportCard";
 
-    // Build all payloads upfront
-    const allPayloads = [];
-    for (const student of validStudents) {
-      const payload = await payloadFn(student);
-      allPayloads.push(payload.students[0]);
-    }
-
-    setBulkActionType("upload");
+    setBulkActionType("send");
     setIsBulkUploading(true);
-    setBulkProgress({ current: 0, total: validStudents.length });
+    setBulkSummary(null);
+    setBulkCurrentName("");
+    setBulkProgress({ current: 0, total: validStudents.length, sent: 0, failed: 0 });
+    validStudents.forEach((s) =>
+      updateStatus(s._id, `${labelName}: Preparing ⏳`),
+    );
 
     try {
+      // Render and capture PDFs for 3 students at a time.
+      const allPayloads = new Array(validStudents.length);
+      let preparedCount = 0;
+
+      await runWithConcurrency(validStudents, 3, async (student, index) => {
+        let pdfData = null;
+        if (needsPdf) {
+          const hiddenKey = addHiddenReport(student._id, hiddenType);
+          try {
+            await waitForDom(() => {
+              const el = document.getElementById(`printableArea-${student._id}`);
+              return el && el.children.length > 0 ? el : null;
+            }, 25000);
+            await new Promise((r) => setTimeout(r, 120));
+            pdfData = await generateReportCardPDF(student._id);
+          } catch (err) {
+            console.error(`PDF generation failed for ${student.fullName}:`, err);
+          } finally {
+            removeHiddenReport(hiddenKey);
+          }
+        }
+
+        const payload = await payloadFn(student, pdfData);
+        allPayloads[index] = payload.students[0];
+        preparedCount++;
+        setBulkCurrentName(student.fullName);
+        setBulkProgress({
+          current: preparedCount,
+          total: validStudents.length,
+          sent: 0,
+          failed: 0,
+        });
+        updateStatus(student._id, `${labelName}: Queued`);
+        await new Promise((r) => setTimeout(r, 50));
+      });
+
       const res = await fetch(`${API_URL}/whatsapp/send-report-links`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           students: allPayloads,
           sessionId,
-          delayMs: 3000, // 3 second gap between messages to avoid ban
+          delayMs: 1000, // 1 second gap between messages
         }),
       });
 
+      const startData = await res.json().catch(() => ({}));
       if (!res.ok) {
-        throw new Error(`Server error: ${res.status}`);
+        throw new Error(startData.message || `Server error: ${res.status}`);
       }
 
       // Poll progress until complete
-      let polling = true;
       let pollCount = 0;
-      const maxPolls = 300; // Max 10 minutes (300 * 2s)
-      let progress = { current: 0, total: validStudents.length };
-      while (polling && pollCount < maxPolls) {
-        await new Promise((r) => setTimeout(r, 2000)); // Poll every 2 seconds
+      const maxPolls = 1200; // ~12 minutes at 600ms polling
+      let progress = {
+        current: 0,
+        total: validStudents.length,
+        sent: 0,
+        failed: 0,
+        status: "processing",
+        results: [],
+      };
+
+      while (pollCount < maxPolls) {
+        await new Promise((r) => setTimeout(r, 600));
         pollCount++;
-        const progRes = await fetch(`${API_URL}/whatsapp/import-progress/${sessionId}`);
-        progress = await progRes.json();
+        try {
+          const progRes = await fetch(`${API_URL}/whatsapp/import-progress/${sessionId}`);
+          if (!progRes.ok) continue;
+          progress = await progRes.json();
+        } catch {
+          continue;
+        }
 
         setBulkProgress({
           current: progress.current || 0,
           total: progress.total || validStudents.length,
+          sent: progress.sent || 0,
+          failed: progress.failed || 0,
         });
 
-        // Update individual student statuses based on results
         if (progress.results) {
           progress.results.forEach((r) => {
             updateStatus(
@@ -2243,38 +2396,51 @@ const StudentListPage = () => {
           });
         }
 
-        if (
-          progress.status === "completed" ||
-          progress.status === "failed" ||
-          progress.current >= progress.total
-        ) {
-          polling = false;
-        }
+        if (progress.status === "completed") break;
       }
 
+      const sent = progress.sent || 0;
+      const failed = progress.failed || 0;
       setIsBulkUploading(false);
-      toast.success(
-        `${labelName} Complete: ${progress.current}/${progress.total} processed`,
-      );
+      setBulkCurrentName("");
+      setBulkSummary({
+        title: `${labelName} Send Complete`,
+        total: validStudents.length,
+        success: sent,
+        failed,
+      });
+
+      if (failed > 0) {
+        toast.error(`${labelName}: ${sent} sent, ${failed} failed.`);
+      } else {
+        toast.success(`${labelName}: ${sent}/${validStudents.length} sent successfully.`);
+      }
     } catch (err) {
       console.error("Bulk broadcast error:", err);
+      setHiddenReports([]);
       setIsBulkUploading(false);
+      setBulkCurrentName("");
+      setBulkSummary({
+        title: `${labelName} Send Failed`,
+        total: validStudents.length,
+        success: 0,
+        failed: validStudents.length,
+        error: err.message,
+      });
       toast.error(`${labelName} failed: ${err.message}`);
     }
   };
 
   const sendReportCardsToParents = () => {
-    processBroadcast("reportCard", "Report Card", async (student) => {
+    processBroadcast("reportCard", "Report Card", async (student, pdfData) => {
       const msg = `Dear ${student.parentContact?.parentName || "Parent"},\n\nGreetings from Aneja Kiddos School.\n\nWe are pleased to share the academic report card for your ward, *${student.fullName}* for session *${selectedSession}*.\n\n*Student Details:*\n• Class: ${student.gradeLevel || "N/A"}\n• Section: ${student.section || "N/A"}\n\nPlease find the detailed report card attached with this message. We encourage you to review the academic progress and reach out to the class teacher for any queries.\n\nWarm regards,\n*Administration*\n*Aneja Kiddos School*`;
-
-      const pdfData = await generateReportCardPDF(student._id);
 
       return {
         students: [
           {
             id: student._id,
             fullName: student.fullName,
-            parentContact: student.parentContact,
+            parentName: student.parentContact?.parentName,
             parentPhone: student.parentContact?.phone,
             pdfData,
             reportLink: student.reportCardUrl,
@@ -2287,15 +2453,15 @@ const StudentListPage = () => {
   };
 
   const sendClassTestReportsToParents = () => {
-    processBroadcast("classTest", "Class Test", async (student) => {
+    processBroadcast("classTest", "Class Test", async (student, pdfData) => {
       const msg = `Dear ${student.parentContact?.parentName || "Parent"},\n\nGreetings from Aneja Kiddos School.\n\nPlease find attached the recent *Class Test Report* for your ward.\n\n*Student Details:*\n• Name: *${student.fullName}*\n• Class: ${student.gradeLevel || "N/A"}\n• Section: ${student.section || "N/A"}\n• Session: ${selectedSession}\n\nWe encourage you to review the scores to track their continuous academic progress. If you have any concerns, please feel free to connect with the respective subject teachers.\n\nWarm regards,\n*Administration*\n*Aneja Kiddos School*`;
-
-      const pdfData = await generateReportCardPDF(student._id);
 
       return {
         students: [
           {
             id: student._id,
+            fullName: student.fullName,
+            parentName: student.parentContact?.parentName,
             parentPhone: student.parentContact?.phone,
             pdfData,
             reportLink: student.reportClassTestUrl,
@@ -2308,15 +2474,15 @@ const StudentListPage = () => {
   };
 
   const sendNtseReportsToParents = () => {
-    processBroadcast("ntse", "NTSE", async (student) => {
+    processBroadcast("ntse", "NTSE", async (student, pdfData) => {
       const msg = `Dear ${student.parentContact?.parentName || "Parent"},\n\nGreetings from Aneja Kiddos School.\n\nWe are sharing the attached *NTSE (National Talent Search Examination) Report* for your ward.\n\n*Student Details:*\n• Name: *${student.fullName}*\n• Class: ${student.gradeLevel || "N/A"}\n• Section: ${student.section || "N/A"}\n• Session: ${selectedSession}\n\nThis assessment helps us gauge their aptitude for competitive environments. Kindly go through the detailed report attached herewith.\n\nWarm regards,\n*Administration*\n*Aneja Kiddos School*`;
-
-      const pdfData = await generateReportCardPDF(student._id);
 
       return {
         students: [
           {
             id: student._id,
+            fullName: student.fullName,
+            parentName: student.parentContact?.parentName,
             parentPhone: student.parentContact?.phone,
             pdfData,
             reportLink: student.reportNTSEUrl,
@@ -2329,15 +2495,15 @@ const StudentListPage = () => {
   };
 
   const sendPtReportsToParents = () => {
-    processBroadcast("ptTest", "PT Test", async (student) => {
+    processBroadcast("ptTest", "PT Test", async (student, pdfData) => {
       const msg = `Dear ${student.parentContact?.parentName || "Parent"},\n\nGreetings from Aneja Kiddos School.\n\nPlease find attached the *Periodic Test (PT) Report* for your ward.\n\n*Student Details:*\n• Name: *${student.fullName}*\n• Class: ${student.gradeLevel || "N/A"}\n• Section: ${student.section || "N/A"}\n• Session: ${selectedSession}\n\nPeriodic assessments are crucial for identifying areas of improvement and strengths. We request you to review the attached document and guide them accordingly at home.\n\nWarm regards,\n*Administration*\n*Aneja Kiddos School*`;
-
-      const pdfData = await generateReportCardPDF(student._id);
 
       return {
         students: [
           {
             id: student._id,
+            fullName: student.fullName,
+            parentName: student.parentContact?.parentName,
             parentPhone: student.parentContact?.phone,
             pdfData,
             reportLink: student.reportPTUrl,
@@ -2360,7 +2526,10 @@ const StudentListPage = () => {
       students: [
         {
           id: student._id,
+          fullName: student.fullName,
+          parentName: student.parentContact?.parentName,
           parentPhone: student.parentContact?.phone,
+          reportType: "custom",
           message: formattedMessage,
         },
       ],
@@ -2371,7 +2540,9 @@ const StudentListPage = () => {
     const formattedMessage = htmlToWhatsappText(personalMessageContent);
 
     if (!formattedMessage.trim()) return;
+    if (sendingPersonalId) return;
 
+    setSendingPersonalId(student._id);
     try {
       updateStatus(student._id, "Personal: Sending...");
 
@@ -2390,6 +2561,7 @@ const StudentListPage = () => {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(payload),
       });
+      const data = await res.json().catch(() => ({}));
 
       updateStatus(
         student._id,
@@ -2399,10 +2571,15 @@ const StudentListPage = () => {
       if (res.ok) {
         setPersonalMessageStudentId(null);
         setPersonalMessageContent("");
-        toast.success("Sent");
+        toast.success("Message sent successfully");
+      } else {
+        toast.error(data.message || "Failed to send message");
       }
     } catch {
       updateStatus(student._id, "Personal: Failed ✗");
+      toast.error("Failed to send message");
+    } finally {
+      setSendingPersonalId(null);
     }
   };
 
@@ -2415,8 +2592,9 @@ const StudentListPage = () => {
 
   return (
     <div className="min-h-screen bg-gray-50 pb-20 p-3 md:p-8 animate-fade-in">
-      {hiddenStudentForReport && (
+      {hiddenReports.map((entry) => (
         <div
+          key={entry.key}
           style={{
             position: "fixed",
             top: 0,
@@ -2430,40 +2608,107 @@ const StudentListPage = () => {
           }}
         >
           <ReportCardPage
-            key={`${hiddenStudentForReport}-${bulkReportType}`}
-            studentId={hiddenStudentForReport}
+            studentId={entry.studentId}
             isAutoUploadMode={true}
             academicYear={selectedSession}
-            reportType={bulkReportType}
+            reportType={entry.reportType}
+            onUploadSuccess={(err, url, viewType) =>
+              handleHiddenUploadResult(entry.studentId, err, url, viewType)
+            }
           />
         </div>
-      )}
+      ))}
 
-      {isBulkUploading &&
+      {(isBulkUploading || bulkSummary) &&
         createPortal(
-          <div className="fixed inset-0 bg-black/80 backdrop-blur-sm z-[9999] flex flex-col items-center justify-center text-white">
-            <div className="bg-white p-8 rounded-2xl text-center shadow-2xl max-w-sm w-full">
-              <div className="w-16 h-16 border-4 border-violet-100 border-t-violet-600 rounded-full animate-spin mx-auto mb-4"></div>
-              <h3 className="text-gray-900 font-extrabold text-xl mb-1">
-                {bulkActionType === "upload"
-                  ? "Uploading Reports..."
-                  : "Preparing Print..."}
-              </h3>
-              <p className="text-gray-500 font-medium text-sm mb-4">
-                Session: {selectedSession}
-              </p>
+          <div className="fixed inset-0 bg-black/80 backdrop-blur-sm z-[9999] flex flex-col items-center justify-center px-4">
+            <div className="bg-white p-7 rounded-2xl text-center shadow-2xl w-full max-w-sm">
+              {isBulkUploading ? (
+                <>
+                  <div className="w-16 h-16 border-4 border-violet-100 border-t-violet-600 rounded-full animate-spin mx-auto mb-4"></div>
+                  <h3 className="text-gray-900 font-extrabold text-xl mb-1">
+                    {bulkActionType === "upload"
+                      ? "Uploading Reports..."
+                      : bulkActionType === "send"
+                        ? "Sending Reports..."
+                        : "Preparing Print..."}
+                  </h3>
+                  <p className="text-gray-500 font-medium text-sm mb-1">
+                    Session: {selectedSession}
+                  </p>
+                  {bulkCurrentName && (
+                    <p className="text-violet-600 font-bold text-xs mb-3 truncate">
+                      {bulkCurrentName}
+                    </p>
+                  )}
 
-              <div className="bg-gray-100 rounded-full h-3 w-full overflow-hidden mb-2">
-                <div
-                  className="bg-violet-600 h-full transition-all duration-300"
-                  style={{
-                    width: `${(bulkProgress.current / bulkProgress.total) * 100}%`,
-                  }}
-                ></div>
-              </div>
-              <p className="text-violet-600 font-extrabold text-md">
-                {bulkProgress.current} / {bulkProgress.total} Processed
-              </p>
+                  <div className="bg-gray-100 rounded-full h-3 w-full overflow-hidden mb-2">
+                    <div
+                      className="bg-violet-600 h-full transition-all duration-300"
+                      style={{
+                        width: `${bulkProgress.total ? Math.min(100, (bulkProgress.current / bulkProgress.total) * 100) : 0}%`,
+                      }}
+                    ></div>
+                  </div>
+                  <p className="text-violet-600 font-extrabold text-sm">
+                    {bulkProgress.current} / {bulkProgress.total} Processed
+                  </p>
+
+                  {bulkActionType === "send" && (
+                    <div className="flex justify-center gap-2 mt-3 text-[11px] font-bold">
+                      <span className="bg-emerald-50 text-emerald-700 border border-emerald-100 px-3 py-1 rounded-full">
+                        Sent: {bulkProgress.sent || 0}
+                      </span>
+                      <span className="bg-red-50 text-red-700 border border-red-100 px-3 py-1 rounded-full">
+                        Failed: {bulkProgress.failed || 0}
+                      </span>
+                    </div>
+                  )}
+
+                  <p className="text-[11px] text-gray-400 mt-4">
+                    Please keep this window open until it finishes.
+                  </p>
+                </>
+              ) : (
+                <>
+                  <div
+                    className={`w-16 h-16 rounded-full flex items-center justify-center mx-auto mb-4 border ${
+                      bulkSummary.failed > 0
+                        ? "bg-amber-50 border-amber-200 text-amber-600"
+                        : "bg-emerald-50 border-emerald-200 text-emerald-600"
+                    }`}
+                  >
+                    <svg className="w-8 h-8" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2.5}>
+                      <path strokeLinecap="round" strokeLinejoin="round" d="M5 13l4 4L19 7" />
+                    </svg>
+                  </div>
+                  <h3 className="text-gray-900 font-extrabold text-xl mb-1">
+                    {bulkSummary.title}
+                  </h3>
+                  <p className="text-gray-500 font-medium text-xs mb-4">
+                    Total: {bulkSummary.total}
+                  </p>
+                  <div className="flex justify-center gap-2 mb-4 text-xs font-bold">
+                    <span className="bg-emerald-50 text-emerald-700 border border-emerald-100 px-4 py-2 rounded-xl">
+                      Success: {bulkSummary.success}
+                    </span>
+                    <span className="bg-red-50 text-red-700 border border-red-100 px-4 py-2 rounded-xl">
+                      Failed: {bulkSummary.failed}
+                    </span>
+                  </div>
+                  {bulkSummary.error && (
+                    <p className="text-xs text-red-600 bg-red-50 border border-red-100 rounded-lg px-3 py-2 mb-4 break-words">
+                      {bulkSummary.error}
+                    </p>
+                  )}
+                  <button
+                    onClick={() => setBulkSummary(null)}
+                    className="w-full bg-violet-600 hover:bg-violet-700 text-white font-bold text-sm py-2.5 rounded-xl transition"
+                  >
+                    Close
+                  </button>
+                </>
+              )}
             </div>
           </div>,
           document.body
@@ -2849,11 +3094,12 @@ const StudentListPage = () => {
                                   onClick={() => sendPersonalMsg(student)}
                                   disabled={
                                     isQuillEmpty(personalMessageContent) ||
-                                    !whatsappReady
+                                    !whatsappReady ||
+                                    sendingPersonalId === student._id
                                   }
-                                  className="bg-green-100 text-green-700 border border-green-200 rounded font-bold px-2 py-1 text-xs hover:bg-green-200"
+                                  className="bg-green-100 text-green-700 border border-green-200 rounded font-bold px-2 py-1 text-xs hover:bg-green-200 disabled:opacity-50"
                                 >
-                                  ✓
+                                  {sendingPersonalId === student._id ? "..." : "✓"}
                                 </button>
                                 <button
                                   onClick={() => {
@@ -2910,6 +3156,9 @@ const StudentListPage = () => {
                                         <ReportCardPage
                                           studentId={student._id}
                                           academicYear={selectedSession}
+                                          onUploadSuccess={(err, url, type) =>
+                                            applyUploadedUrl(student._id, url, type)
+                                          }
                                         />
                                       </div>
                                     </Dialog.Content>
@@ -3085,6 +3334,9 @@ const StudentListPage = () => {
                                 <ReportCardPage
                                   studentId={student._id}
                                   academicYear={selectedSession}
+                                  onUploadSuccess={(err, url, type) =>
+                                    applyUploadedUrl(student._id, url, type)
+                                  }
                                 />
                               </div>
                             </Dialog.Content>
@@ -3118,11 +3370,15 @@ const StudentListPage = () => {
                               onClick={() => sendPersonalMsg(student)}
                               disabled={
                                 isQuillEmpty(personalMessageContent) ||
-                                !whatsappReady
+                                !whatsappReady ||
+                                sendingPersonalId === student._id
                               }
-                              className="px-3 py-1.5 text-xs font-bold text-white bg-blue-600 rounded disabled:opacity-50"
+                              className="px-3 py-1.5 text-xs font-bold text-white bg-blue-600 rounded disabled:opacity-50 flex items-center gap-2"
                             >
-                              Send Message
+                              {sendingPersonalId === student._id && (
+                                <span className="inline-block w-3 h-3 border-2 border-white/40 border-t-white rounded-full animate-spin" />
+                              )}
+                              {sendingPersonalId === student._id ? "Sending..." : "Send Message"}
                             </button>
                           </div>
                         </div>
