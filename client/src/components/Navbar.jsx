@@ -45,31 +45,39 @@ const Navbar = () => {
 
   useEffect(() => {
     let isMounted = true;
+    let pollTimer: any;
 
-    fetch(`${BACKEND}/api/whatsapp/status`)
-      .then((res) => res.json())
-      .then((data) => {
-        if (!isMounted) return;
-        if (data.status === "connected") {
-          setWhatsappStatus("WhatsApp connected ✅");
-          setShowWarningBanner(false);
-        } else if (data.status === "qr" && data.qrCode) {
-          setQr(data.qrCode);
-          setWhatsappStatus("Scan this QR with WhatsApp");
-          setShowWarningBanner(true);
-        } else {
-          setWhatsappStatus("Disconnected ❌");
-          setShowWarningBanner(true);
-        }
-      })
-      .catch(() => {
-        if (isMounted) {
-          setWhatsappStatus("Disconnected ❌");
-          setShowWarningBanner(true);
-        }
-      });
+    const fetchWaStatus = () => {
+      fetch(`${BACKEND}/api/whatsapp/status`)
+        .then((res) => res.json())
+        .then((data) => {
+          if (!isMounted) return;
+          if (data.status === "connected") {
+            setWhatsappStatus("WhatsApp connected ✅");
+            setShowWarningBanner(false);
+          } else if (data.status === "qr" && data.qrCode) {
+            setQr(data.qrCode);
+            setWhatsappStatus("Scan this QR with WhatsApp");
+            setShowWarningBanner(true);
+          } else {
+            setWhatsappStatus("Disconnected ❌");
+            setShowWarningBanner(true);
+          }
+        })
+        .catch(() => {
+          if (isMounted) {
+            setWhatsappStatus("Disconnected ❌");
+            setShowWarningBanner(true);
+          }
+        });
+    };
 
-    const handleConnect = () => console.log("Socket connected:", socket.id);
+    fetchWaStatus();
+
+    const handleConnect = () => {
+      console.log("Socket connected:", socket.id);
+      fetchWaStatus();
+    };
 
     const handleQr = (qrString) => {
       setQr(qrString);
@@ -97,15 +105,21 @@ const Navbar = () => {
     };
 
     socket.on("connect", handleConnect);
+    socket.on("reconnect", handleConnect);
     socket.on("qr", handleQr);
     socket.on("ready", handleReady);
     socket.on("auth_failure", handleAuthFailure);
     socket.on("disconnect", handleDisconnect);
     socket.on("disconnected", handleDisconnect);
 
+    // Fallback poll: status ko har 15 second mein check karein agar socket event miss ho gaya ho
+    pollTimer = setInterval(fetchWaStatus, 15000);
+
     return () => {
       isMounted = false;
+      if (pollTimer) clearInterval(pollTimer);
       socket.off("connect", handleConnect);
+      socket.off("reconnect", handleConnect);
       socket.off("qr", handleQr);
       socket.off("ready", handleReady);
       socket.off("auth_failure", handleAuthFailure);
