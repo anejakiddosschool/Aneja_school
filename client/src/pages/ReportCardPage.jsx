@@ -704,10 +704,18 @@ const ReportCardPage = ({ studentId, isAutoUploadMode = false, academicYear, onU
     document.head.appendChild(newMeta);
     if (originalMeta) originalMeta.remove();
 
+    let node;
     try {
       await new Promise((r) => setTimeout(r, 100));
-      const node = document.getElementById(`reportCard-${id}`);
+      node = document.getElementById(`reportCard-${id}`);
       if (!node) throw new Error("Report card is not ready yet. Please try again.");
+
+      // Temporarily remove the sheet-paper border-image gradient for upload
+      // so it matches the printed version (print CSS removes the gradient border).
+      const sheetPaper = node.querySelector('.sheet-paper');
+      if (sheetPaper) {
+        sheetPaper.style.setProperty('border-image', 'none', 'important');
+      }
 
       // JPEG at 1.5x is much smaller and faster to capture and upload than
       // the old 2x PNG, while still looking sharp on screen and in print.
@@ -728,6 +736,14 @@ const ReportCardPage = ({ studentId, isAutoUploadMode = false, academicYear, onU
     } finally {
       if (newMeta.parentNode) document.head.removeChild(newMeta);
       if (originalMeta) document.head.appendChild(originalMeta);
+
+      // Restore border-image so the page renders normally after capture.
+      if (node) {
+        const sheetPaper = node.querySelector('.sheet-paper');
+        if (sheetPaper) {
+          sheetPaper.style.removeProperty('border-image');
+        }
+      }
     }
   };
 
