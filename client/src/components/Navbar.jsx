@@ -45,7 +45,7 @@ const Navbar = () => {
 
   useEffect(() => {
     let isMounted = true;
-    let pollTimer: any;
+    let pollTimer;
 
     const fetchWaStatus = () => {
       fetch(`${BACKEND}/api/whatsapp/status`)
