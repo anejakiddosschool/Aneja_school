@@ -13,6 +13,16 @@ router.get("/status", (req, res) => {
   return res.json({ status: "disconnected" });
 });
 
+// Logout WhatsApp device (stays disconnected until manually reconnected)
+router.post("/logout", async (req, res) => {
+  try {
+    await logoutWhatsApp();
+    return res.json({ message: "WhatsApp logged out" });
+  } catch (error) {
+    return res.status(500).json({ error: error.message });
+  }
+});
+
 // Reconnect WhatsApp client
 router.post("/reconnect", async (req, res) => {
   try {

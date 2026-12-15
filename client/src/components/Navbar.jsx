@@ -89,7 +89,7 @@ const Navbar = () => {
       setQr("");
       setWhatsappStatus(msg || "WhatsApp connected ✅");
       setShowWarningBanner(false);
-      setTimeout(() => setShowWhatsAppQr(false), 3000);
+      setShowWhatsAppQr(false);
     };
 
     const handleAuthFailure = (msg) => {
@@ -156,10 +156,14 @@ const Navbar = () => {
   const handleWaLogout = async () => {
     setWhatsappStatus("Logging out...");
     setQr("");
+    setShowWhatsAppQr(false);
+    setShowWarningBanner(true);
     try {
       await fetch(`${BACKEND}/api/whatsapp/logout`, { method: "POST" });
+      setWhatsappStatus("Disconnected ❌");
     } catch (error) {
       console.error("Logout failed", error);
+      setWhatsappStatus("Logout failed");
     }
   };
 

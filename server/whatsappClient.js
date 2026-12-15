@@ -374,11 +374,6 @@ async function logoutWhatsApp() {
   await clearSessionData();
   
   if (io) io.emit("disconnected", "Logged out manually");
-
-  // Fetch fresh QR
-  setTimeout(() => {
-     initWhatsApp(io);
-  }, 3000);
 }
 
 async function sendWhatsAppMessage(phoneNumber, message) {
